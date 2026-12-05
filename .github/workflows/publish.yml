@@ -155,19 +155,22 @@ jobs:
             sign_file "$package"
           done
 
-          # Generate repository and file databases.
+          # Generate repository database.
           cd "$REPO_DIR"
 
-          repo-add plan.db *.pkg.tar.zst
+          repo-add plan.db.tar.gz *.pkg.tar.zst
+
+          # Sign repository database.
+          sign_file plan.db.tar.gz
+          ln -sf plan.db.tar.gz plan.db
+          ln -sf plan.db.tar.gz.sig plan.db.sig
 
           # Generate checksums for published files.
           sha256sum \
             *.pkg.tar.zst \
             *.pkg.tar.zst.sig \
-            plan.db \
-            plan.db.sig \
-            plan.files \
-            plan.files.sig \
+            plan.db.tar.gz \
+            plan.db.tar.gz.sig \
             > SHA256SUMS
 
           # Create a minimal landing page.
