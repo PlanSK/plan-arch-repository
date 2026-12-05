@@ -158,11 +158,7 @@ jobs:
           # Generate repository and file databases.
           cd "$REPO_DIR"
 
-          repo-add --files plan.db *.pkg.tar.zst
-
-          # Sign repository databases.
-          sign_file plan.db
-          sign_file plan.files
+          repo-add plan.db *.pkg.tar.zst
 
           # Generate checksums for published files.
           sha256sum \
