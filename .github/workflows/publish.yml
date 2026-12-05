@@ -105,6 +105,10 @@ jobs:
           gh release download "$INCY_TAG" \
             --repo INCY-DEV/incy-platforms \
             --pattern 'incy-linux-x64.pkg.tar.zst' \
+            --dir "$INCY_DIR"
+
+          gh release download latest \
+            --repo INCY-DEV/incy-platforms \
             --pattern SHA256SUMS \
             --dir "$INCY_DIR"
 
