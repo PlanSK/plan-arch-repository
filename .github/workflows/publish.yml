@@ -1,0 +1,224 @@
+
+name: Publish Arch Linux repository
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build repository database
+    runs-on: ubuntu-latest
+
+    container:
+      image: archlinux:base-devel
+
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --needed --noconfirm \
+            github-cli \
+            jq \
+            gnupg
+
+      - name: Download, verify and sign packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          SIGNING_KEY: "282ACAD3370DB60ACE083180BB4054BB7278250D"
+        run: |
+          set -euo pipefail
+
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 -p "$GNUPGHOME"
+
+          PUBLIC_DIR="$GITHUB_WORKSPACE/public"
+          REPO_DIR="$PUBLIC_DIR/x86_64"
+          NOTERIV_DIR="$RUNNER_TEMP/noteriv"
+          INCY_DIR="$RUNNER_TEMP/incy"
+
+          mkdir -p "$REPO_DIR" "$NOTERIV_DIR" "$INCY_DIR"
+
+          # Import and verify the repository public key.
+          NOTERIV_TAG=$(gh api \
+            repos/PlanSK/noteriv-arch/releases/latest \
+            --jq '.tag_name')
+
+          gh release download "$NOTERIV_TAG" \
+            --repo PlanSK/noteriv-arch \
+            --pattern 'noteriv-git-*.pkg.tar.zst' \
+            --pattern 'noteriv-git-*.pkg.tar.zst.asc' \
+            --pattern SHA256SUMS \
+            --pattern noteriv-repo-signing-public.asc \
+            --dir "$NOTERIV_DIR"
+
+          PUBLIC_KEY="$NOTERIV_DIR/noteriv-repo-signing-public.asc"
+
+          ACTUAL_FINGERPRINT=$(gpg --show-keys --with-colons \
+            "$PUBLIC_KEY" |
+            awk -F: '$1 == "fpr" { print $10; exit }')
+
+          test "$ACTUAL_FINGERPRINT" = "$SIGNING_KEY"
+
+          gpg --batch --import "$PUBLIC_KEY"
+
+          # Verify Noteriv checksums.
+          cd "$NOTERIV_DIR"
+
+          sed 's#release/##g' SHA256SUMS |
+            sha256sum --check -
+
+          NOTERIV_PACKAGE=$(find . -maxdepth 1 -type f \
+            -name 'noteriv-git-*.pkg.tar.zst' -print -quit)
+
+          test -n "$NOTERIV_PACKAGE"
+
+          # Verify the original Noteriv package signature.
+          gpg --verify "$NOTERIV_PACKAGE.asc" "$NOTERIV_PACKAGE"
+
+          # Get the current INCY desktop Arch package URL.
+          INCY_URL=$(gh api \
+            repos/INCY-DEV/incy-platforms/contents/RELEASE.json \
+            --jq '.content' |
+            base64 -d |
+            jq -r '.desktop.linux.x64_arch // empty')
+
+          [[ "$INCY_URL" == \
+            https://github.com/INCY-DEV/incy-platforms/releases/download/desktop-v*/incy-linux-x64.pkg.tar.zst ]]
+
+          INCY_TAG=$(printf '%s\n' "$INCY_URL" |
+            sed -n 's#^.*/releases/download/\([^/]*\)/.*#\1#p')
+
+          test -n "$INCY_TAG"
+
+          # Download the official INCY package and checksums.
+          gh release download "$INCY_TAG" \
+            --repo INCY-DEV/incy-platforms \
+            --pattern 'incy-linux-x64.pkg.tar.zst' \
+            --pattern SHA256SUMS \
+            --dir "$INCY_DIR"
+
+          # Verify the official INCY package checksum.
+          cd "$INCY_DIR"
+
+          grep -E \
+            '^[[:xdigit:]]{64}[[:space:]]+[*]?incy-linux-x64\.pkg\.tar\.zst$' \
+            SHA256SUMS |
+            sha256sum --check -
+
+          # Import the private signing key.
+          printf '%s' "$GPG_PRIVATE_KEY" |
+            gpg --batch --import
+
+          SECRET_FINGERPRINT=$(gpg --with-colons \
+            --list-secret-keys "$SIGNING_KEY" |
+            awk -F: '$1 == "fpr" { print $10; exit }')
+
+          test "$SECRET_FINGERPRINT" = "$SIGNING_KEY"
+
+          # Copy verified packages to the repository directory.
+          cp "$NOTERIV_DIR/$NOTERIV_PACKAGE" "$REPO_DIR/"
+          cp "$INCY_DIR/incy-linux-x64.pkg.tar.zst" "$REPO_DIR/"
+
+          cp "$PUBLIC_KEY" "$PUBLIC_DIR/plan-repo-key.asc"
+
+          # Sign a file using the repository signing key.
+          sign_file() {
+            local file="$1"
+
+            printf '%s' "$GPG_PASSPHRASE" |
+              gpg --batch --yes \
+                --pinentry-mode loopback \
+                --passphrase-fd 0 \
+                --local-user "$SIGNING_KEY" \
+                --detach-sign \
+                --output "$file.sig" \
+                "$file"
+          }
+
+          # Sign both packages.
+          for package in "$REPO_DIR"/*.pkg.tar.zst; do
+            sign_file "$package"
+          done
+
+          # Generate repository and file databases.
+          cd "$REPO_DIR"
+
+          repo-add --files plan.db *.pkg.tar.zst
+
+          # Sign repository databases.
+          sign_file plan.db
+          sign_file plan.files
+
+          # Generate checksums for published files.
+          sha256sum \
+            *.pkg.tar.zst \
+            *.pkg.tar.zst.sig \
+            plan.db \
+            plan.db.sig \
+            plan.files \
+            plan.files.sig \
+            > SHA256SUMS
+
+          # Create a minimal landing page.
+          cat > "$PUBLIC_DIR/index.html" <<'EOF'
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8">
+            <title>PlanSK Arch Linux Repository</title>
+          </head>
+          <body>
+            <h1>PlanSK Arch Linux Repository</h1>
+            <p>Pacman repository for x86_64.</p>
+            <p><a href="x86_64/plan.db">Repository database</a></p>
+            <p><a href="plan-repo-key.asc">Repository signing key</a></p>
+          </body>
+          </html>
+          EOF
+
+      - name: Upload Pages artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: github-pages
+          path: public/
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    name: Deploy GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Download Pages artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: github-pages
+          path: public
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: public
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
