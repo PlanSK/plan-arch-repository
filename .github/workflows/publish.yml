@@ -120,6 +120,23 @@ jobs:
             SHA256SUMS |
             sha256sum --check -
 
+          # Extract package metadata and create a versioned filename.
+          INCY_PACKAGE="$INCY_DIR/incy-linux-x64.pkg.tar.zst"
+
+          INCY_PKGINFO=$(bsdtar -xOf "$INCY_PACKAGE" .PKGINFO)
+
+          INCY_PKGNAME=$(awk -F ' = ' '$1 == "pkgname" { print $2; exit }' <<< "$INCY_PKGINFO")
+          INCY_PKGVER=$(awk -F ' = ' '$1 == "pkgver" { print $2; exit }' <<< "$INCY_PKGINFO")
+          INCY_ARCH=$(awk -F ' = ' '$1 == "arch" { print $2; exit }' <<< "$INCY_PKGINFO")
+
+          test -n "$INCY_PKGNAME"
+          test -n "$INCY_PKGVER"
+          test -n "$INCY_ARCH"
+
+          INCY_REPO_FILENAME="${INCY_PKGNAME}-${INCY_PKGVER}-${INCY_ARCH}.pkg.tar.zst"
+
+          mv "$INCY_PACKAGE" "$INCY_DIR/$INCY_REPO_FILENAME"
+
           # Import the private signing key.
           printf '%s' "$GPG_PRIVATE_KEY" |
             gpg --batch --import
@@ -132,7 +149,7 @@ jobs:
 
           # Copy verified packages to the repository directory.
           cp "$NOTERIV_DIR/$NOTERIV_PACKAGE" "$REPO_DIR/"
-          cp "$INCY_DIR/incy-linux-x64.pkg.tar.zst" "$REPO_DIR/"
+          cp "$INCY_DIR/$INCY_REPO_FILENAME" "$REPO_DIR/"
 
           cp "$PUBLIC_KEY" "$PUBLIC_DIR/plan-repo-key.asc"
 
