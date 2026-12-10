@@ -3,6 +3,8 @@ name: Publish Arch Linux repository
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
 
 permissions:
   contents: read
@@ -14,8 +16,79 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check:
+    name: Check upstream versions
+    runs-on: ubuntu-latest
+
+    outputs:
+      changed: ${{ steps.compare.outputs.changed }}
+
+    steps:
+      - name: Compare upstream versions
+        id: compare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Get the latest Noteriv package filename.
+          NOTERIV_PACKAGE=$(gh api \
+            repos/PlanSK/noteriv-arch/releases/latest \
+            --jq '[.assets[].name |
+              select(test("^noteriv-git-.*\\.pkg\\.tar\\.zst$"))] |
+              first // empty')
+
+          test -n "$NOTERIV_PACKAGE"
+
+          # Get the current INCY release tag.
+          INCY_URL=$(gh api \
+            repos/INCY-DEV/incy-platforms/contents/RELEASE.json \
+            --jq '.content' |
+            base64 -d |
+            jq -r '.desktop.linux.x64_arch // empty')
+
+          [[ "$INCY_URL" == \
+            https://github.com/INCY-DEV/incy-platforms/releases/download/desktop-v*/incy-linux-x64.pkg.tar.zst ]]
+
+          INCY_TAG=$(printf '%s\n' "$INCY_URL" |
+            sed -n 's#^.*/releases/download/\([^/]*\)/.*#\1#p')
+
+          test -n "$INCY_TAG"
+
+          # Manual runs always force publication.
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Manual run: publication forced."
+            exit 0
+          fi
+
+          # Read the currently published version manifest.
+          PUBLISHED=$(curl -fsS \
+            https://plansK.github.io/plan-arch-repository/versions.json \
+            || true)
+
+          if [[ -z "$PUBLISHED" ]]; then
+            echo "No published version manifest found."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          OLD_NOTERIV=$(jq -r '.noteriv_package // empty' <<< "$PUBLISHED")
+          OLD_INCY=$(jq -r '.incy_release_tag // empty' <<< "$PUBLISHED")
+
+          if [[ "$NOTERIV_PACKAGE" != "$OLD_NOTERIV" ||
+                "$INCY_TAG" != "$OLD_INCY" ]]; then
+            echo "Upstream updates detected."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No upstream updates."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build repository database
+    needs: check
+    if: needs.check.outputs.changed == 'true'
     runs-on: ubuntu-latest
 
     container:
@@ -190,6 +263,15 @@ jobs:
             plan.db.tar.gz.sig \
             > SHA256SUMS
 
+          # Create the version manifest.
+          jq -n \
+            --arg noteriv_package "$(basename "$NOTERIV_PACKAGE")" \
+            --arg incy_release_tag "$INCY_TAG" \
+            '{
+              noteriv_package: $noteriv_package,
+              incy_release_tag: $incy_release_tag
+            }' > "$PUBLIC_DIR/versions.json"
+
           # Create a minimal landing page.
           cat > "$PUBLIC_DIR/index.html" <<'EOF'
           <!DOCTYPE html>
@@ -217,7 +299,8 @@ jobs:
 
   deploy:
     name: Deploy GitHub Pages
-    needs: build
+    needs: [check, build]
+    if: needs.check.outputs.changed == 'true'
     runs-on: ubuntu-latest
 
     environment:
